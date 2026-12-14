@@ -13,14 +13,17 @@ inline and marked as such.
 import dataclasses
 import datetime as dt
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import lxml.etree as ET
 import pytest
+import requests
 
 from openlibrary.bookworm.adapters import doab
 from openlibrary.bookworm.adapters.doab import (
     Bitstream,
+    DoabAdapter,
     DoabOaiError,
     clean_contributor_name,
     handle_from_oai_identifier,
@@ -38,6 +41,7 @@ from openlibrary.bookworm.adapters.doab import (
     to_import_record,
 )
 from openlibrary.bookworm.opds import OPEN_ACCESS_REL
+from openlibrary.bookworm.registry import FeedRegistry
 from openlibrary.core.acquisitions import _is_safe_url
 from openlibrary.plugins.importapi.import_validator import CompleteBook, FeedSourcedBook, import_validator
 
@@ -74,6 +78,21 @@ def test_parse_first_page_reads_records_deleted_and_token():
     assert FIRST_PAGE.deleted == ["20.500.12854/79864"]
     assert FIRST_PAGE.resumption_token == "xoai///com_20.500.12854_5/100"
     assert FIRST_PAGE.complete_list_size == 73892
+    assert FIRST_PAGE.records[0].datestamp == dt.datetime(2022, 1, 31, 19, 40, 9, tzinfo=dt.UTC)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2022-01-31T19:40:09Z", dt.datetime(2022, 1, 31, 19, 40, 9, tzinfo=dt.UTC)),
+        ("2022-01-31T21:40:09+02:00", dt.datetime(2022, 1, 31, 19, 40, 9, tzinfo=dt.UTC)),
+        ("2022-01-31", dt.datetime(2022, 1, 31, tzinfo=dt.UTC)),  # day granularity, also valid OAI-PMH
+        ("yesterday", None),
+        (None, None),
+    ],
+)
+def test_parse_datestamp(value, expected):
+    assert doab._parse_datestamp(value) == expected
 
 
 def test_parse_last_page_has_no_token():
@@ -749,3 +768,142 @@ def test_import_validator_accepts_doab_when_registered(monkeypatch):
 
 def test_complete_record_validates_even_unregistered():
     CompleteBook.model_validate(to_import_record(_record("62823")))
+
+
+# --- Adapter ---
+
+
+class _Response:
+    def __init__(self, content: bytes = b"", status: int = 200):
+        self.content = content
+        self.status_code = status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
+
+
+class _Session:
+    """Answers each ``get`` with the next queued response (bytes, a _Response, or an exception to raise)."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.urls: list[str] = []
+
+    def get(self, url, **kwargs):
+        self.urls.append(url)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response if isinstance(response, _Response) else _Response(response)
+
+
+FEED = FeedRegistry(provider_name="doab", url=doab.OAI_URL, feed_type="doab", data={})
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+FIRST_PAGE_XML = (SAMPLES / "listrecords_first_page.xml").read_bytes()
+LAST_PAGE_XML = (SAMPLES / "listrecords_last_page.xml").read_bytes()
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    calls: list[float] = []
+    monkeypatch.setattr(doab.time, "sleep", calls.append)
+    return calls
+
+
+def _query(url: str) -> dict[str, str]:
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+
+def _harvest(session, *, since=EPOCH, max_pages=None):
+    state: dict = {}
+    records = list(DoabAdapter().iter_records(FEED, since=since, session=session, max_pages=max_pages, state=state))
+    return records, state
+
+
+@pytest.mark.parametrize(
+    ("since", "token", "expected"),
+    [
+        (EPOCH, None, {"verb": "ListRecords", "metadataPrefix": "xoai", "set": "com_20.500.12854_5"}),
+        (
+            dt.datetime(2026, 12, 10, 8, 30, tzinfo=dt.UTC),
+            None,
+            {"verb": "ListRecords", "metadataPrefix": "xoai", "set": "com_20.500.12854_5", "from": "2026-12-10"},
+        ),
+        (dt.datetime(2026, 12, 10, tzinfo=dt.UTC), "xoai///com_20.500.12854_5/100", {"verb": "ListRecords", "resumptionToken": "xoai///com_20.500.12854_5/100"}),
+    ],
+)
+def test_list_records_url(since, token, expected):
+    assert _query(doab.list_records_url(doab.OAI_URL, since, token)) == expected
+
+
+def test_follows_the_token_to_the_last_page(sleeps):
+    session = _Session(FIRST_PAGE_XML, LAST_PAGE_XML)
+    records, state = _harvest(session)
+
+    handles = [record["identifiers"]["doab"][0].removeprefix("20.500.12854/") for record, _ in records]
+    assert handles == ["62823", "101067", "42183", "129910", "80031", "181229", "98470", "56611", "44622", "172394"]
+    assert records[0][1] == dt.datetime(2022, 1, 31, 19, 40, 9, tzinfo=dt.UTC)
+    assert _query(session.urls[1]) == {"verb": "ListRecords", "resumptionToken": "xoai///com_20.500.12854_5/100"}
+    assert sleeps == [doab.REQUEST_DELAY]  # between the two pages, not after the last
+    assert state == {"deleted": 2}  # one per page, never yielded
+
+
+def test_norecordsmatch_is_an_empty_run(sleeps):
+    records, state = _harvest(_Session((SAMPLES / "norecordsmatch.xml").read_bytes()), since=dt.datetime(2099, 1, 1, tzinfo=dt.UTC))
+    assert records == []
+    assert state == {"deleted": 0}
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _Response(status=503),  # still failing after the session's retries
+        _Response(status=403),
+        requests.ConnectionError("reset"),
+        _oai('<error code="badResumptionToken">expired</error>'),  # synthetic
+        b"<html><body>Service unavailable</body></html>",  # synthetic: a proxy error page
+        FIRST_PAGE_XML[:2000],  # synthetic: a page cut off mid-transfer
+    ],
+)
+def test_a_failed_page_raises_so_the_cursor_holds(failure, sleeps):
+    with pytest.raises(doab.DoabFetchError, match="page 2"):
+        _harvest(_Session(FIRST_PAGE_XML, failure))
+
+
+def test_a_record_repeated_across_pages_is_yielded_once(sleeps):
+    # synthetic: DOAB's list shifted mid-crawl, so page 2 repeats page 1's records
+    repeated = FIRST_PAGE_XML.replace(b">xoai///com_20.500.12854_5/100</resumptionToken>", b"></resumptionToken>")
+    records, _ = _harvest(_Session(FIRST_PAGE_XML, repeated))
+    assert len(records) == len({record["source_records"][0] for record, _ in records}) == 8
+
+
+def test_a_record_that_fails_to_map_is_skipped_not_the_crawl(monkeypatch, sleeps, caplog):
+    real = doab.to_import_record
+
+    def flaky(record):
+        if record.handle == "20.500.12854/62823":
+            raise KeyError("shape drift")
+        return real(record)
+
+    monkeypatch.setattr(doab, "to_import_record", flaky)
+    records, _ = _harvest(_Session(FIRST_PAGE_XML, LAST_PAGE_XML))
+    assert len(records) == 9
+    assert "could not map 20.500.12854/62823" in caplog.text
+
+
+def test_a_repeated_token_stops_and_flags_truncation(sleeps):
+    # synthetic: DOAB answers page 2 with page 1's token
+    session = _Session(FIRST_PAGE_XML, FIRST_PAGE_XML, LAST_PAGE_XML)
+    _, state = _harvest(session)
+    assert len(session.urls) == 2
+    assert state["truncated"] is True
+
+
+def test_max_pages_stops_and_flags_truncation(sleeps):
+    session = _Session(FIRST_PAGE_XML, LAST_PAGE_XML)
+    records, state = _harvest(session, max_pages=1)
+    assert len(records) == 8
+    assert len(session.urls) == 1
+    assert state["truncated"] is True

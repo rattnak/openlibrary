@@ -1,4 +1,4 @@
-"""DOAB (Directory of Open Access Books) parser for the BookWorm feed harvest (#14819).
+"""DOAB (Directory of Open Access Books) source for the BookWorm feed harvest (#14819).
 
 DOAB (https://doabooks.org) lists peer-reviewed open-access academic books. It
 has no OPDS feed, but its DSpace instance serves OAI-PMH at
@@ -11,11 +11,15 @@ the licence, the cover image, the full-text link and the publisher's *name*
 (``oapen.relation.isPublishedBy`` is a UUID; the name sits under
 ``linkedItemsMetadata``).
 
-This is the parser only. Nothing imports it yet: the adapter class that fetches
-pages and follows ``resumptionToken``, and the ``FEEDS``/``NON_OPDS_ADAPTERS``
-entries, come in a follow-up PR. Everything here is pure (bytes in, data out) so
-captured responses are the fixtures, and a change to DOAB's xoai layout breaks a
-test instead of a harvest silently staging nothing.
+:class:`DoabAdapter` walks DOAB's Books set page by page (``resumptionToken``),
+asking only for records changed since the feed's cursor (``from``), and hands
+each mapped record to the harvester. Everything else here is pure (bytes in,
+data out) so captured responses are the fixtures, and a change to DOAB's xoai
+layout breaks a test instead of a harvest silently staging nothing.
+
+DOAB reports deleted records, but only as ``transient`` (it may stop reporting
+one). They are counted and logged, never applied: removing a record from Open
+Library needs a person's review.
 
 The record's id is its DOAB handle, and imports match on it alone (``doab`` in
 ``add_book.ID_MATCHED_SOURCES``). So the only ISBN emitted is the e-edition's,
@@ -43,11 +47,13 @@ import datetime as dt
 import html
 import logging
 import re
+import time
 import unicodedata
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import lxml.etree as ET
+import requests
 
 from openlibrary.bookworm.opds import OPEN_ACCESS_REL
 from openlibrary.catalog.utils import get_publication_year, published_in_future_year
@@ -55,7 +61,9 @@ from openlibrary.coverstore.utils import is_allowed_cover_url
 from openlibrary.utils.isbn import check_digit_10, check_digit_13, normalize_isbn
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
+
+    from openlibrary.bookworm.registry import FeedRegistry
 
 logger = logging.getLogger("openlibrary.bookworm.adapters.doab")
 
@@ -64,6 +72,14 @@ OAI_NS: Final = "http://www.openarchives.org/OAI/2.0/"
 XOAI_NS: Final = "http://www.lyncode.com/xoai"
 OAI_ID_PREFIX: Final = "oai:directory.doabooks.org:"
 HANDLE_URL: Final = "https://directory.doabooks.org/handle/{handle}"
+OAI_URL: Final = "https://directory.doabooks.org/oai/request"
+BOOKS_SET: Final = "com_20.500.12854_5"
+"""DOAB's Books collection. Chapters are a separate set (``com_20.500.12854_7``)."""
+
+REQUEST_DELAY = 10
+"""Seconds between page requests, the crawl delay DOAB's robots.txt asks for."""
+
+REQUEST_TIMEOUT = 60
 
 _DOAB_BITSTREAM_RE: Final = re.compile(
     r"^https://directory\.doabooks\.org/bitstream/(?P<handle>20\.500\.12854/[0-9]+(?:\.[0-9]+)?)/(?P<sequence>[0-9]+)/(?P<name>[^?#/\\\s]+)\Z"
@@ -142,6 +158,8 @@ class DoabRecord:
     series: tuple[str, ...]
     thumbnails: tuple[Bitstream, ...]
     series_numbers: tuple[str, ...] = ()
+    datestamp: dt.datetime | None = None
+    """When DOAB last changed the record (its OAI header ``datestamp``), tz-aware UTC."""
 
 
 class OaiPage(NamedTuple):
@@ -278,9 +296,22 @@ def handle_from_oai_identifier(oai_id: str | None) -> str | None:
     return handle if _HANDLE_RE.match(handle) else None
 
 
-def _parse_record(md: ET._Element, handle: str) -> DoabRecord:
+def _parse_datestamp(value: str | None) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        logger.warning("doab: unparsable <datestamp> %r", value)
+        return None
+    return parsed.replace(tzinfo=dt.UTC) if parsed.tzinfo is None else parsed.astimezone(dt.UTC)
+
+
+def _parse_record(header: ET._Element, md: ET._Element, handle: str) -> DoabRecord:
+    datestamp = header.find(f"{{{OAI_NS}}}datestamp")
     return DoabRecord(
         handle=handle,
+        datestamp=_parse_datestamp(datestamp.text if datestamp is not None else None),
         titles=_texts(_xoai_values(md, "dc", "title")),
         alternative_titles=_texts(_xoai_values(md, "dc", "title", "alternative")),
         authors=_texts(_xoai_values(md, "dc", "contributor", "author")),
@@ -349,7 +380,7 @@ def parse_oai_page(content: bytes) -> OaiPage:
         if md is None:
             logger.warning("doab: %s has no xoai metadata; skipping", handle)
             continue
-        records.append(_parse_record(md, handle))
+        records.append(_parse_record(header, md, handle))
 
     token_el = root.find(f".//{{{OAI_NS}}}resumptionToken")
     token = _collapse(token_el.text) if token_el is not None else ""
@@ -724,3 +755,97 @@ def to_import_record(record: DoabRecord) -> dict[str, Any] | None:
     if acquisition := build_acquisition(record):
         out["acquisitions"] = [acquisition]
     return out
+
+
+class DoabFetchError(Exception):
+    """A page could not be fetched or parsed. Raised so the harvester holds the cursor."""
+
+
+def list_records_url(base_url: str, since: dt.datetime | None, token: str | None) -> str:
+    """The ``ListRecords`` request for the first page (``token`` None) or a later one."""
+    if token:
+        # OAI-PMH allows nothing but the verb alongside a resumptionToken.
+        params = {"verb": "ListRecords", "resumptionToken": token}
+    else:
+        params = {"verb": "ListRecords", "metadataPrefix": "xoai", "set": BOOKS_SET}
+        # The harvester's "no cursor yet" is the 1970 epoch. A date-only ``from``
+        # re-reads up to a day of changes, which absorbs clock skew with DOAB.
+        if since is not None and since.year > 1970:
+            params["from"] = since.date().isoformat()
+    return f"{base_url}?{urllib.parse.urlencode(params)}"
+
+
+class DoabAdapter:
+    """Walk DOAB's OAI-PMH Books set, yielding ``(import_record, datestamp)`` for each mappable record.
+
+    Registered as a ``modified_since`` feed: DOAB filters by ``from`` on its side,
+    so a run after the first fetches only the pages holding changed books.
+
+    - A page that fails to fetch or parse (after the session's retries) raises
+      :class:`DoabFetchError`, so the harvester reports the feed failed and holds
+      the cursor; the next run re-reads the same window.
+    - A record that fails to map is logged and skipped, like the OPDS path skips a
+      malformed publication: it would fail the same way every run.
+    - A resumption token is an offset into DOAB's list, so a long crawl can meet
+      the same record twice if the list shifts; it is yielded once.
+    - Deleted records are counted in ``state["deleted"]``, never yielded.
+    - A resumption token that comes back again ends the run with
+      ``state["truncated"]``, so the harvest reports it instead of looping.
+    """
+
+    def iter_records(
+        self,
+        feed: FeedRegistry,
+        *,
+        since: dt.datetime,
+        session: requests.Session,
+        max_pages: int | None = None,
+        state: dict | None = None,
+    ) -> Iterator[tuple[dict[str, Any], dt.datetime | None]]:
+        token: str | None = None
+        pages = 0
+        deleted = 0
+        seen: set[str] = set()
+        tokens: set[str] = set()
+        while True:
+            if max_pages is not None and pages >= max_pages:
+                # Stopping early and letting the cursor advance would skip the rest for good.
+                if state is not None:
+                    state["truncated"] = True
+                logger.info("doab: stopping at max_pages=%d (cursor would skip the rest)", max_pages)
+                break
+            url = list_records_url(feed.url, since, token)
+            try:
+                response = session.get(url, timeout=REQUEST_TIMEOUT)
+                response.raise_for_status()
+                page = parse_oai_page(response.content)
+            except (requests.RequestException, DoabOaiError, ValueError, ET.XMLSyntaxError) as exc:
+                raise DoabFetchError(f"doab: page {pages + 1} ({url}) failed: {exc}") from exc
+            pages += 1
+            deleted += len(page.deleted)
+            for record in page.records:
+                if record.handle in seen:
+                    continue
+                seen.add(record.handle)
+                try:
+                    import_record = to_import_record(record)
+                except Exception:
+                    logger.exception("doab: could not map %s; skipping it this run", record.handle)
+                    continue
+                if import_record:
+                    yield import_record, record.datestamp
+            if not (token := page.resumption_token):
+                break
+            if token in tokens:
+                # Following it would re-read the same pages forever. Flagged like the OPDS path's pagination loop.
+                logger.warning("doab: resumptionToken %r came back again; stopping (cursor will advance past unfetched pages)", token)
+                if state is not None:
+                    state["truncated"] = True
+                break
+            tokens.add(token)
+            if REQUEST_DELAY:
+                time.sleep(REQUEST_DELAY)
+        if deleted:
+            logger.info("doab: DOAB reported %d deleted record(s); not applied, since removing a record needs review", deleted)
+        if state is not None:
+            state["deleted"] = deleted
