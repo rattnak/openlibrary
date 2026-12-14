@@ -31,6 +31,7 @@ from urllib3.util import Retry
 from infogami import config
 from openlibrary.bookworm import opds
 from openlibrary.bookworm.adapters.bookdash import BookdashAdapter
+from openlibrary.bookworm.adapters.doab import DoabAdapter
 from openlibrary.bookworm.registry import FEED_TYPE_OPDS, FeedRegistry
 from openlibrary.core.acquisitions import Acquisition
 from openlibrary.core.imports import Batch
@@ -325,6 +326,7 @@ class OpdsAdapter:
 
 NON_OPDS_ADAPTERS: dict[str, type[SourceAdapter]] = {
     "bookdash": BookdashAdapter,
+    "doab": DoabAdapter,
 }
 """Non-OPDS source adapters, keyed by ``feed_type``.
 
@@ -524,7 +526,7 @@ def _harvest_native(
     now: dt.datetime | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Harvest a feed that filters server-side via ``?modified_since=<cursor>``.
+    """Harvest a feed that filters server-side by the cursor (OPDS ``?modified_since=``, OAI-PMH ``from=``).
 
     The adapter returns only records modified since the cursor (the server
     filtered them), so every record is kept and its ``modified`` ignored.
@@ -568,8 +570,8 @@ def _harvest_by_full_crawl(
     Deliberately parallel to :func:`_harvest_native` rather than sharing its body:
     the adapter yields the whole corpus every run and this filters by each
     record's ``modified`` timestamp on our side, parking the cursor at the newest
-    one seen. Used for OPDS feeds with no server-side filter (BWB) and for every
-    non-OPDS source (Book Dash), which crawl in full by nature.
+    one seen. Used for OPDS feeds with no server-side filter (BWB) and for
+    non-OPDS sources that can't filter by date (Book Dash).
 
     A record with ``modified=None`` (a source that can't date its records) is
     always kept and never advances the cursor — change detection is then the only

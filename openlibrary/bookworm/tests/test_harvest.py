@@ -10,7 +10,9 @@ import web
 
 from openlibrary.bookworm import harvest, opds
 from openlibrary.bookworm.adapters import bookdash as bookdash_adapter
+from openlibrary.bookworm.adapters import doab as doab_adapter
 from openlibrary.bookworm.adapters.bookdash import BookdashAdapter
+from openlibrary.bookworm.adapters.doab import DoabAdapter
 from openlibrary.bookworm.harvest import _as_utc
 from openlibrary.bookworm.registry import CURSOR_MODIFIED_SINCE, FeedRegistry
 from openlibrary.core.acquisitions import Acquisition
@@ -846,6 +848,9 @@ def test_get_adapter_dispatches_on_feed_type():
     bd_feed = FeedRegistry(provider_name="bookdash", url=BOOKDASH_SITEMAP, feed_type="bookdash", data={})
     assert isinstance(harvest.get_adapter(bd_feed), BookdashAdapter)
 
+    doab_feed = FeedRegistry(provider_name="doab", url=doab_adapter.OAI_URL, feed_type="doab", data={})
+    assert isinstance(harvest.get_adapter(doab_feed), DoabAdapter)
+
 
 def test_get_adapter_treats_empty_feed_type_as_opds():
     # Rows written before feed_type was a dispatch key carry no value.
@@ -923,6 +928,57 @@ def test_harvest_bookdash_transient_failure_holds_the_cursor(bookworm_db, monkey
     after = FeedRegistry.get_by_id(feed.id)
     assert after is not None
     assert after.last_updated is None
+
+
+# DOAB (#14819): a non-OPDS source that filters by date on its side (OAI-PMH `from`),
+# so it harvests through the modified_since path rather than a full crawl.
+
+SAMPLES_DOAB = SAMPLES / "doab"
+
+
+class _DoabSession:
+    """Serves the first and last captured ListRecords pages in order; ``fail_on`` makes that request fail."""
+
+    def __init__(self, fail_on: int | None = None):
+        self.pages = [(SAMPLES_DOAB / "listrecords_first_page.xml").read_bytes(), (SAMPLES_DOAB / "listrecords_last_page.xml").read_bytes()]
+        self.fail_on = fail_on
+        self.calls: list[str] = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(url)
+        if len(self.calls) == self.fail_on:
+            raise requests.ConnectionError("reset")
+        return _BytesResponse(content=self.pages[len(self.calls) - 1])
+
+
+def _doab_feed():
+    return _register_active("doab", doab_adapter.OAI_URL, feed_type="doab", id_strategy="handle", cursor_style=CURSOR_MODIFIED_SINCE)
+
+
+def test_harvest_doab_stages_items_and_advances_the_cursor(bookworm_db, monkeypatch):
+    monkeypatch.setattr(doab_adapter, "REQUEST_DELAY", 0)
+    feed = _doab_feed()
+
+    result = harvest.harvest_feed(feed, session=_DoabSession(), now=NOW)
+
+    assert result["records"] == 10
+    assert result["deleted"] == 2
+    rows = list(bookworm_db.select("import_item"))
+    assert len(rows) == 10
+    assert "doab:20.500.12854/62823" in {r.ia_id for r in rows}
+    assert {b.name for b in bookworm_db.select("import_batch")} == {"doab-feed"}
+    # A modified_since feed parks the cursor at the run's start, so the next run asks DOAB for changes since then.
+    assert _as_utc(FeedRegistry.get_by_id(feed.id).last_updated) == NOW
+
+
+def test_harvest_doab_failure_holds_the_cursor(bookworm_db, monkeypatch):
+    monkeypatch.setattr(doab_adapter, "REQUEST_DELAY", 0)
+    feed = _doab_feed()
+
+    results = {r["feed"]: r for r in harvest.harvest_all(session=_DoabSession(fail_on=2))}
+
+    assert results["doab"].get("error") is True
+    assert FeedRegistry.get_by_id(feed.id).last_updated is None
 
 
 # Standard Ebooks (#14748): the Feed Registry's first AUTHENTICATED source.

@@ -328,6 +328,16 @@ class TestConnectorConfig:
         assert feed.supports_modified_since is False  # cursor_style=client
         assert feed.status == "pending"  # never auto-activated
 
+    def test_doab_registers_by_name_only_as_a_server_filtered_non_opds_feed(self, registry_db):
+        """DOAB's ~65k-book backfill takes hours, so it is never registered by default."""
+        cli.register_command(ol_config="x.yml")
+        assert "doab" not in registered()
+        cli.register_command(ol_config="x.yml", provider="doab")
+        feed = registered()["doab"]
+        assert feed.feed_type == "doab"
+        assert feed.supports_modified_since is True
+        assert feed.status == "pending"
+
     def test_standard_ebooks_row_references_the_key_by_NAME_not_value(self, registry_db):
         """The secret must never be written to the registry; only its config-key
         name is stored, to be resolved from olsystem config at harvest time."""

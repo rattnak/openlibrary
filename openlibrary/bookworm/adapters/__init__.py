@@ -12,6 +12,7 @@ The OPDS implementation lives in :class:`~openlibrary.bookworm.harvest.OpdsAdapt
 adapters live here, one module per source:
 
 - :mod:`openlibrary.bookworm.adapters.bookdash` — scrapes bookdash.org.
+- :mod:`openlibrary.bookworm.adapters.doab` — harvests DOAB's OAI-PMH feed.
 
 Adding a new non-OPDS source means writing an ``iter_records`` here and wiring it
 into ``NON_OPDS_ADAPTERS`` in :mod:`openlibrary.bookworm.harvest`. See that

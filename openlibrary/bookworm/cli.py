@@ -258,6 +258,17 @@ FEEDS: dict[str, dict] = {
         # our side by each URL's <lastmod>.
         "cursor_style": CURSOR_CLIENT,
     },
+    "doab": {
+        # A non-OPDS source: OAI-PMH (metadataPrefix=xoai), handled by DoabAdapter
+        # in openlibrary/bookworm/adapters/doab.py. Books set only, not chapters.
+        "url": "https://directory.doabooks.org/oai/request",
+        "feed_type": "doab",
+        # Unused by the adapter (records are keyed on the DOAB handle). Recorded for clarity.
+        "id_strategy": "handle",
+        # DOAB filters by OAI-PMH `from` on its side, so runs after the first
+        # fetch only the pages holding changed books.
+        "cursor_style": CURSOR_MODIFIED_SINCE,
+    },
     "standard_ebooks": {
         # OPDS 2.0 via content negotiation (the harvester sends
         # Accept: application/opds+json). /all is the crawlable whole catalogue.
