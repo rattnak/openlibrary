@@ -19,7 +19,7 @@ until ImportBot has run.
 |---|---|
 | `openlibrary/bookworm/registry.py` | `feed_registry` rows: url, `feed_type`, cursor, connector config |
 | `openlibrary/bookworm/opds.py` | OPDS 2.0 → import record (with `acquisitions[]`) |
-| `openlibrary/bookworm/adapters/` | non-OPDS source adapters (one module per source, e.g. `bookdash.py`) |
+| `openlibrary/bookworm/adapters/` | non-OPDS source adapters (one module per source, e.g. `bookdash.py`, `doab.py`) |
 | `openlibrary/bookworm/harvest.py` | fetch, parse, submit, advance the cursor; `OpdsAdapter` + `feed_type` dispatch |
 | `openlibrary/bookworm/cli.py` | the command line: `harvest` (the cron entrypoint), `register` (the feed list, in git), `preview` (what would match, writing nothing) |
 
@@ -285,6 +285,7 @@ Confirmed with the Lenny maintainer, 2026-09-06:
 | `project_gutenberg` | `modified_since` | ~78k items; seed the cursor |
 | `betterworldbooks` | `client` (full crawl) | **not registered by default** — Cloudflare 403s our proxy egress. Register with `--provider betterworldbooks` once allowlisted. |
 | `bookdash` | `client` (full crawl) | non-OPDS (`feed_type=bookdash`); scrapes bookdash.org. ~hundreds of free African picture books. Cursor is the sitemap's `<lastmod>`. |
+| `doab` | `modified_since` (OAI-PMH `from`) | non-OPDS (`feed_type=doab`); DOAB's OAI-PMH Books set, ~65k open-access academic books. **not registered by default**: register with `--provider doab`. 100 records a page at 10 s a page (DOAB's crawl delay), so an unseeded backfill is ~740 pages (the list includes deleted records), 2-4 hours; seed `--since` to stage it in steps. Deletions are logged, never applied. Covers need `directory.doabooks.org` allowed by the proxy and by `add_book` (#13682). |
 | `standard_ebooks` | `client` (full crawl) | ~1k items. **Authenticated** (HTTP Basic). **not registered by default** — needs `standard_ebooks_key` in `olsystem`. Register with `--provider standard_ebooks`. See "Authenticated feeds" below. |
 
 ## Adding a non-OPDS source
@@ -302,8 +303,10 @@ rather than a second importer. Three steps, each small:
 2. **Register it for dispatch.** Add `"<feed_type>": YourAdapter` to
    `NON_OPDS_ADAPTERS` in `harvest.py`.
 3. **Add the feed.** Add an entry to `FEEDS` in `cli.py` with `feed_type` set to
-   your key and `cursor_style: "client"` (a non-OPDS source is crawled in full,
-   filtered on our side by each record's `modified`). Then roll it out with the
+   your key. Use `cursor_style: "client"` when the source can't filter by date
+   (it is crawled in full and filtered on our side by each record's `modified`),
+   or `modified_since` when it can, as DOAB's OAI-PMH `from` does: the adapter
+   then builds the filtered request from `since`. Then roll it out with the
    usual register → dry-run → activate sequence above.
 
 **Fixture tests are the point.** A scraper rots silently when the upstream site is
